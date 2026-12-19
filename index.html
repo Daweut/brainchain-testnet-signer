@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Penandatangan Testnet BrainChain</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#111;color:#eee;line-height:1.5}
+  h1{font-size:20px} .card{background:#1c1c1c;border:1px solid #333;border-radius:12px;padding:14px;margin:12px 0}
+  button{display:block;width:100%;padding:14px;font-size:16px;border:0;border-radius:10px;background:#2f7d32;color:#fff;margin:10px 0}
+  button:disabled{background:#444;color:#999}
+  button.warn{background:#8d6e00}
+  code{word-break:break-all;font-size:13px;color:#9fd}
+  pre{white-space:pre-wrap;word-break:break-all;background:#000;padding:10px;border-radius:8px;font-size:12px;max-height:40vh;overflow:auto}
+  .bad{color:#f88}.ok{color:#8f8} table{width:100%;font-size:14px} td{padding:3px 0;vertical-align:top}
+  td:first-child{color:#aaa;width:38%}
+</style>
+</head>
+<body>
+<h1>Penandatangan Testnet BrainChain</h1>
+<p>Halaman ini hanya untuk <b>testnet</b> (Base Sepolia). Token test USDC tidak bernilai.
+Halaman ini <b>tidak pernah</b> meminta frasa pemulihan atau private key.
+Tanda tangan hanya terjadi di aplikasi wallet kamu.</p>
+
+<div class="card">
+  <b>Langkah 1 — Sambungkan wallet</b>
+  <button id="btnConnect">Sambungkan Wallet</button>
+  <div id="walletInfo">Belum tersambung.</div>
+</div>
+
+<div class="card">
+  <b>Langkah 2 — Ambil challenge harga (grades 0,25 test USDC)</b>
+  <p>Isi grade canary tetap:<br>
+  Brief: <code>Canary grade replay test brief.</code><br>
+  Result: <code>Canary result.</code></p>
+  <button id="btnChallenge" disabled>Ambil Challenge 402</button>
+  <div id="challengeInfo"></div>
+</div>
+
+<div class="card">
+  <b>Langkah 3 — Periksa lalu tanda tangan</b>
+  <div id="signInfo">Challenge belum diambil.</div>
+  <button id="btnSign" disabled>Tanda Tangan di Wallet</button>
+</div>
+
+<div class="card">
+  <b>Langkah 4 — Kirim pembayaran + order</b>
+  <button id="btnSend" disabled>Kirim Order Grades</button>
+  <div id="sendInfo"></div>
+</div>
+
+<div class="card">
+  <b>Langkah 5 — Uji replay</b>
+  <p>Mengirim ulang request dan signature yang <b>persis sama</b>. Menurut docs,
+  hasilnya harus order yang sama, bukan order/charge baru.</p>
+  <button id="btnReplay" class="warn" disabled>Kirim Ulang Signature yang Sama (Replay)</button>
+  <div id="replayInfo"></div>
+</div>
+
+<script>
+"use strict";
+const ENDPOINT = "https://brain.testnet.usebrainchain.com/x402/grades";
+const CHAIN_ID = 84532; // Base Sepolia
+const CHAIN_HEX = "0x14a34";
+const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
+const EXPECTED_FROM = "0x9A8ab4Bf37b166B8fd29360FA02c19DA3D83d672";
+const MAX_VALUE = 1000000n; // maks 1 test USDC per tanda tangan
+const BODY = JSON.stringify({brief:"Canary grade replay test brief.", result:"Canary result."});
+
+let account = null, accept = null, authorization = null, paymentHeader = null, countdown = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function fail(el, msg){ el.innerHTML = '<p class="bad">Berhenti: ' + esc(msg) + '</p>'; }
+
+$("btnConnect").onclick = async () => {
+  const info = $("walletInfo");
+  if (!window.ethereum) return fail(info, "Wallet tidak terdeteksi. Buka halaman ini dari browser dApp di dalam aplikasi wallet kamu.");
+  try {
+    const accounts = await window.ethereum.request({method:"eth_requestAccounts"});
+    account = accounts[0];
+    let chain = await window.ethereum.request({method:"eth_chainId"});
+    if (parseInt(chain,16) !== CHAIN_ID) {
+      try {
+        await window.ethereum.request({method:"wallet_switchEthereumChain", params:[{chainId:CHAIN_HEX}]});
+      } catch(e) {
+        if (e.code === 4902) {
+          await window.ethereum.request({method:"wallet_addEthereumChain", params:[{
+            chainId:CHAIN_HEX, chainName:"Base Sepolia",
+            nativeCurrency:{name:"Sepolia ETH", symbol:"ETH", decimals:18},
+            rpcUrls:["https://sepolia.base.org"],
+            blockExplorerUrls:["https://sepolia.basescan.org"]}]});
+        } else throw e;
+      }
+      chain = await window.ethereum.request({method:"eth_chainId"});
+    }
+    if (parseInt(chain,16) !== CHAIN_ID) return fail(info, "Jaringan bukan Base Sepolia (84532). Dibatalkan.");
+    if (account.toLowerCase() !== EXPECTED_FROM.toLowerCase())
+      return fail(info, "Alamat wallet " + account + " tidak sama dengan alamat testnet yang disiapkan. Dibatalkan.");
+    info.innerHTML = '<p class="ok">Tersambung.</p><table>' +
+      '<tr><td>Alamat</td><td><code>'+esc(account)+'</code></td></tr>' +
+      '<tr><td>Jaringan</td><td>Base Sepolia (84532) — testnet</td></tr></table>';
+    $("btnChallenge").disabled = false;
+  } catch(e){ fail(info, e.message || e); }
+};
+
+$("btnChallenge").onclick = async () => {
+  const info = $("challengeInfo");
+  info.textContent = "Mengambil challenge…";
+  try {
+    const res = await fetch(ENDPOINT, {method:"POST", headers:{"Content-Type":"application/json"}, body:BODY});
+    if (res.status !== 402) return fail(info, "Server menjawab " + res.status + ", bukan 402. Dibatalkan.");
+    const header = res.headers.get("PAYMENT-REQUIRED");
+    if (!header) return fail(info, "Header PAYMENT-REQUIRED tidak ada. Dibatalkan.");
+    const challenge = JSON.parse(atob(header));
+    if (challenge.x402Version !== 2) return fail(info, "x402Version bukan 2. Dibatalkan.");
+    accept = (challenge.accepts||[]).find(a => a.network === "eip155:84532");
+    if (!accept) return fail(info, "Tidak ada opsi pembayaran Base Sepolia. Dibatalkan.");
+    if (accept.scheme !== "exact") return fail(info, "Scheme bukan exact. Dibatalkan.");
+    if ((accept.asset||"").toLowerCase() !== USDC.toLowerCase()) return fail(info, "Token bukan test USDC Base Sepolia. Dibatalkan.");
+    const value = BigInt(accept.amount);
+    if (value <= 0n || value > MAX_VALUE) return fail(info, "Nilai di luar batas 0–1 test USDC. Dibatalkan.");
+    if (!accept.extra || accept.extra.name !== "USDC" || accept.extra.version !== "2")
+      return fail(info, "Domain EIP-712 bukan USDC versi 2. Dibatalkan.");
+    if (accept.maxTimeoutSeconds !== 300) return fail(info, "maxTimeoutSeconds bukan 300. Dibatalkan.");
+
+    const now = Math.floor(Date.now()/1000);
+    const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
+    const nonce = "0x" + [...nonceBytes].map(b=>b.toString(16).padStart(2,"0")).join("");
+    authorization = {
+      from: account, to: accept.payTo, value: accept.amount,
+      validAfter: String(now - 60), validBefore: String(now + accept.maxTimeoutSeconds),
+      nonce: nonce
+    };
+    info.innerHTML = '<p class="ok">Challenge cocok semua pemeriksaan.</p>';
+    $("signInfo").innerHTML = "<table>" +
+      "<tr><td>Jaringan</td><td>Base Sepolia (84532) — testnet</td></tr>" +
+      "<tr><td>Token</td><td>test USDC <code>"+esc(USDC)+"</code></td></tr>" +
+      "<tr><td>Nilai</td><td><b>"+esc((Number(value)/1e6).toString())+" test USDC</b> ("+esc(accept.amount)+" unit)</td></tr>" +
+      "<tr><td>Dari</td><td><code>"+esc(authorization.from)+"</code></td></tr>" +
+      "<tr><td>Penerima (payTo)</td><td><code>"+esc(authorization.to)+"</code></td></tr>" +
+      "<tr><td>Nonce</td><td><code>"+esc(nonce)+"</code></td></tr>" +
+      "<tr><td>Berlaku sampai</td><td>"+esc(new Date(authorization.validBefore*1000).toLocaleTimeString())+
+        ' (<span id="cd">300</span> detik lagi)</td></tr></table>' +
+      "<p>Periksa di aplikasi wallet: jaringan Base Sepolia, nilai 0,25 test USDC. " +
+      "Kalau wallet menampilkan jaringan/nilai lain, <b>tolak</b>.</p>";
+    clearInterval(countdown);
+    countdown = setInterval(() => {
+      const left = authorization.validBefore - Math.floor(Date.now()/1000);
+      const el = $("cd"); if (el) el.textContent = Math.max(left,0);
+      if (left <= 0) { clearInterval(countdown); $("btnSign").disabled = true; }
+    }, 1000);
+    $("btnSign").disabled = false;
+  } catch(e){ fail(info, e.message || e); }
+};
+
+$("btnSign").onclick = async () => {
+  const info = $("signInfo");
+  try {
+    if (Math.floor(Date.now()/1000) >= Number(authorization.validBefore))
+      return fail(info, "Challenge kedaluwarsa. Ambil challenge baru di Langkah 2.");
+    const typedData = {
+      types: {
+        EIP712Domain: [
+          {name:"name",type:"string"},{name:"version",type:"string"},
+          {name:"chainId",type:"uint256"},{name:"verifyingContract",type:"address"}],
+        TransferWithAuthorization: [
+          {name:"from",type:"address"},{name:"to",type:"address"},
+          {name:"value",type:"uint256"},{name:"validAfter",type:"uint256"},
+          {name:"validBefore",type:"uint256"},{name:"nonce",type:"bytes32"}]
+      },
+      primaryType: "TransferWithAuthorization",
+      domain: {name:"USDC", version:"2", chainId:CHAIN_ID, verifyingContract:USDC},
+      message: authorization
+    };
+    const signature = await window.ethereum.request({
+      method:"eth_signTypedData_v4", params:[account, JSON.stringify(typedData)]});
+    const payload = {x402Version:2, accepted:accept,
+      payload:{signature:signature, authorization:authorization}};
+    paymentHeader = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+    info.innerHTML += '<p class="ok">Tanda tangan selesai. Signature hanya berlaku untuk ' +
+      '0,25 test USDC ke penerima di atas, sekali pakai, jendela 300 detik.</p>';
+    $("btnSign").disabled = true;
+    $("btnSend").disabled = false;
+  } catch(e){ fail(info, e.message || e); }
+};
+
+async function sendOrder(infoEl){
+  infoEl.textContent = "Mengirim…";
+  try {
+    const res = await fetch(ENDPOINT, {method:"POST",
+      headers:{"Content-Type":"application/json","PAYMENT-SIGNATURE":paymentHeader}, body:BODY});
+    const text = await res.text();
+    let pretty = text;
+    try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch(e){}
+    let payResp = res.headers.get("PAYMENT-RESPONSE") || res.headers.get("X-PAYMENT-RESPONSE") || "";
+    if (payResp) { try { payResp = JSON.stringify(JSON.parse(atob(payResp)), null, 2); } catch(e){} }
+    infoEl.innerHTML = "<p>Status HTTP: <b>"+res.status+"</b></p>" +
+      (payResp ? "<p>PAYMENT-RESPONSE:</p><pre>"+esc(payResp)+"</pre>" : "") +
+      "<p>Respons server apa adanya:</p><pre>"+esc(pretty)+"</pre>" +
+      "<p>Screenshot hasil ini dan kirim ke Muse.</p>";
+    return res.status;
+  } catch(e){ fail(infoEl, e.message || e); return 0; }
+}
+
+$("btnSend").onclick = async () => {
+  $("btnSend").disabled = true;
+  await sendOrder($("sendInfo"));
+  $("btnReplay").disabled = false;
+};
+$("btnReplay").onclick = async () => {
+  $("btnReplay").disabled = true;
+  await sendOrder($("replayInfo"));
+};
+</script>
+</body>
+</html>
